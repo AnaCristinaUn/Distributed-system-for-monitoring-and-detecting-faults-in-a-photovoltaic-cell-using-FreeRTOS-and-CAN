@@ -25,6 +25,9 @@
 #include <stdio.h>
 #include "usart.h"
 #include "measurement_data.h" // To be able to use the shared struct
+#include <string.h>
+#include "modbus_registers.h"
+#include "adc.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -36,6 +39,21 @@
 /* USER CODE BEGIN PD */
 #define UART_RX_QUEUE_LENGTH 256U
 #define TELEMETRY_PERIOD_MS 1000U
+
+#define CMD_START  "START"
+#define CMD_STOP   "STOP"
+#define CMD_STATUS "STATUS"
+#define COMMAND_BUFFER_SIZE 32U
+
+#define MONITORING_START_FLAG  (1U << 0)
+#define MONITORING_STOP_FLAG   (1U << 1)
+
+//#define VREFINT_CAL_ADDR       ((uint16_t *)0x1FFF756AUL) //From specs
+#define VREFINT_CAL_VREF_MV    3000U
+
+#define PV_LOAD_RESISTANCE_OHMS     1000U //New load resistor
+#define PV_DIVIDER_RESISTANCE_OHMS  14700U //10k plus 4.7k
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -61,21 +79,25 @@ static volatile uint32_t uart_rx_error_count = 0U;
 static volatile uint32_t uart_rx_last_error = 0U;
 static volatile uint32_t uart_rx_error_flags = 0U;
 
+static char command_buffer[COMMAND_BUFFER_SIZE];
+static uint32_t command_index = 0U;
+
+static uint8_t monitoring_running = 0U;
 
 /* USER CODE END Variables */
 /* Definitions for RealTimeTask */
 osThreadId_t RealTimeTaskHandle;
-const osThreadAttr_t RealTimeTask_attributes = {//
+const osThreadAttr_t RealTimeTask_attributes = {
   .name = "RealTimeTask",
   .priority = (osPriority_t) osPriorityAboveNormal,
-  .stack_size = 1024
+  .stack_size = 256 * 4 // FIX: was 128 * 4, too small
 };
 /* Definitions for ModbusCommTask */
 osThreadId_t ModbusCommTaskHandle;
 const osThreadAttr_t ModbusCommTask_attributes = {
   .name = "ModbusCommTask",
   .priority = (osPriority_t) osPriorityBelowNormal,
-  .stack_size = 1024
+  .stack_size = 512 * 4 // FIX: was 128 * 4, snprintf + 128 byte buffer overflowed it
 };
 
 /* Private function prototypes -----------------------------------------------*/
@@ -97,7 +119,7 @@ static uint8_t ReadMeasurementSnapshot(
   * @param  None
   * @retval None
   */
-void MX_FREERTOS_Init(void) { //Where we intialise RTOS objects before starting the scheduler
+void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN Init */
 
   /* USER CODE END Init */
@@ -139,6 +161,12 @@ void MX_FREERTOS_Init(void) { //Where we intialise RTOS objects before starting 
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
+
+  // FIX: osThreadNew returns NULL if the heap is too small, catch it here
+  if ((RealTimeTaskHandle == NULL) || (ModbusCommTaskHandle == NULL))
+  {
+      Error_Handler();
+  }
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -152,6 +180,38 @@ void MX_FREERTOS_Init(void) { //Where we intialise RTOS objects before starting 
 * @param argument: Not used
 * @retval None
 */
+
+static HAL_StatusTypeDef ReadAdcChannel(uint32_t channel, uint32_t *raw)
+{
+    ADC_ChannelConfTypeDef sConfig = {0};
+
+    /* Fixed sequencer: deselect both channels, then select only the requested one */
+    sConfig.Rank = ADC_RANK_NONE;
+    sConfig.SamplingTime = ADC_SAMPLINGTIME_COMMON_1;
+
+    sConfig.Channel = ADC_CHANNEL_0;
+    if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK) { return HAL_ERROR; }
+
+    sConfig.Channel = ADC_CHANNEL_VREFINT;
+    if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK) { return HAL_ERROR; }
+
+    sConfig.Channel = channel;
+    sConfig.Rank = ADC_RANK_CHANNEL_NUMBER;
+    if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK) { return HAL_ERROR; }
+
+    if (HAL_ADC_Start(&hadc1) != HAL_OK) { return HAL_ERROR; }
+
+    if (HAL_ADC_PollForConversion(&hadc1, 10U) == HAL_OK)
+    {
+        *raw = HAL_ADC_GetValue(&hadc1);
+        HAL_ADC_Stop(&hadc1);
+        return HAL_OK;
+    }
+
+    HAL_ADC_Stop(&hadc1);
+    return HAL_ERROR;
+}
+
 /* USER CODE END Header_StartRealTimeTask */
 void StartRealTimeTask(void *argument)
 {
@@ -161,33 +221,110 @@ void StartRealTimeTask(void *argument)
 //  {
 //    osDelay(1);
 //  }
-	(void)argument;
-    uint32_t sequence = 0U;
-    for (;;) //Forever
-    {
-        MeasurementSnapshot_t newSnapshot = {0};
+	   (void)argument;
 
-        sequence++;//Increment ID
+	    uint32_t sequence = 0U;
+	    uint32_t adc_raw = 0U;
+	    uint32_t vref_raw = 0U;
+	    uint32_t vdda_mV = 3300U;   /* fallback if the VREFINT read fails */
+	    uint32_t adc_mV = 0U;
+	    uint32_t panel_mV = 0U;
 
-        newSnapshot.sequence_number = sequence; //Give number to ID
-        newSnapshot.timestamp_ms = osKernelGetTickCount(); //Get time to add timestamp
+	    HAL_ADCEx_Calibration_Start(&hadc1);
 
-        /* Temporary test values */
-        newSnapshot.voltage_mV = 5000U;
-        newSnapshot.current_mA = 128U;
-        newSnapshot.power_mW = 640U;
+	    for (;;)
+	    {
+	        /* Wait until monitoring is requested */
+	        osThreadFlagsWait(
+	            MONITORING_START_FLAG,
+	            osFlagsWaitAny,
+	            osWaitForever
+	        );
 
-        newSnapshot.fault_state = PV_STATE_NORMAL;
-        newSnapshot.data_valid = 1U;
+	        /* Monitoring is active */
+	        for (;;)
+	        {
+	            /* Wait for STOP or for the measurement period to expire */
+	            uint32_t flags = osThreadFlagsWait(
+	                MONITORING_STOP_FLAG | MONITORING_START_FLAG,
+	                osFlagsWaitAny,
+	                500U
+	            );
 
-        PublishMeasurementSnapshot(&newSnapshot); //Using the task to publish values through MUTEX
+	            /* Timeout: perform monitoring cycle */
+	            /* FIX: the timeout must be checked FIRST. osFlagsErrorTimeout is 0xFFFFFFFE,
+	               so bit 1 (STOP flag) is set in it and it was being mistaken for STOP */
+	            if (flags == osFlagsErrorTimeout)
+	            {
+	                MeasurementSnapshot_t newSnapshot = {0};
 
-        BSP_LED_Toggle(LED_GREEN);
+	                sequence++;
 
-        osDelay(500U);
-    }
+	                newSnapshot.sequence_number = sequence;
+	                newSnapshot.timestamp_ms = osKernelGetTickCount();
+
+	                if ((ReadAdcChannel(ADC_CHANNEL_VREFINT, &vref_raw) == HAL_OK) &&
+	                    (vref_raw != 0U) &&
+	                    (ReadAdcChannel(ADC_CHANNEL_0, &adc_raw) == HAL_OK))
+	                {
+	                    uint32_t vrefint_cal = (uint32_t)(*VREFINT_CAL_ADDR);
+
+	                    if (vrefint_cal != 0U)
+	                    {
+	                        vdda_mV = (VREFINT_CAL_VREF_MV * vrefint_cal) / vref_raw;
+
+	                        adc_mV = (adc_raw * vdda_mV) / 4095U;
+
+	                        panel_mV = (adc_mV * 147U) / 47U;
+
+	                        newSnapshot.voltage_mV = panel_mV;
+
+	                        newSnapshot.current_uA =
+	                            (panel_mV * 1000U) / PV_LOAD_RESISTANCE_OHMS
+	                            + (panel_mV * 1000U) / PV_DIVIDER_RESISTANCE_OHMS;
+
+	                        newSnapshot.power_uW =
+	                            (panel_mV * newSnapshot.current_uA) / 1000U;
+
+	                        newSnapshot.fault_state = PV_STATE_NORMAL;
+	                        newSnapshot.data_valid = 1U;
+	                    }
+	                    else
+	                    {
+	                        newSnapshot.data_valid = 0U;
+	                        newSnapshot.fault_state = PV_STATE_SENSOR_ERROR;
+	                    }
+	                }
+	                else
+	                {
+	                    newSnapshot.data_valid = 0U;
+	                    newSnapshot.fault_state = PV_STATE_SENSOR_ERROR;
+	                }
+
+	                PublishMeasurementSnapshot(&newSnapshot);
+	                // FIX: commented out, two tasks transmitting on huart2 at the same time makes one of them return HAL_BUSY and drop its message
+	                // (length was also 22 instead of 23, so the \n was cut off)
+	                //HAL_UART_Transmit(&huart2, (uint8_t *)"MEASUREMENT PUBLISHED\r\n", 22U, 100U);
+
+	                BSP_LED_Toggle(LED_GREEN);
+	            }
+	            /* Any other error code (bit 31 set): avoid a busy loop */
+	            else if ((flags & 0x80000000U) != 0U)
+	            {
+	                osDelay(1U);
+	            }
+	            /* STOP received: leave monitoring loop */
+	            else if ((flags & MONITORING_STOP_FLAG) != 0U)
+	            {
+	                break;
+	            }
+
+	            /* START received while already monitoring: ignore it */
+	        }
+	    }
+	}
   /* USER CODE END RealTimeTask */
-}
+
 
 /* USER CODE BEGIN Header_StartModbusCommTask */
 /**
@@ -232,7 +369,108 @@ void StartModbusCommTask(void *argument)
                    0U
                ) == osOK)
         {
-            //   Command processing will be implemented later.
+            // Process received commands
+            if (received_byte == '\r' || received_byte == '\n')
+            {
+                if (command_index > 0U)
+                {
+                    command_buffer[command_index] = '\0';
+                    command_index = 0U;
+
+                    if (strcmp(command_buffer, CMD_START) == 0)
+                    {
+                        if (monitoring_running == 0U)
+                        {
+                            monitoring_running = 1U;
+                            osThreadFlagsSet(RealTimeTaskHandle, MONITORING_START_FLAG);
+
+                            HAL_UART_Transmit(
+                                &huart2,
+                                (uint8_t *)"Monitoring started.\r\n",
+                                21U,
+                                100U
+                            );
+                        }
+                        else
+                        {
+                            HAL_UART_Transmit(
+                                &huart2,
+                                (uint8_t *)"Monitoring already running.\r\n",
+                                29U,
+                                100U
+                            );
+                        }
+                    }
+                    else if (strcmp(command_buffer, CMD_STOP) == 0)
+                    {
+                        if (monitoring_running != 0U)
+                        {
+                            monitoring_running = 0U;
+                            osThreadFlagsSet(RealTimeTaskHandle, MONITORING_STOP_FLAG);
+
+                            HAL_UART_Transmit(
+                                &huart2,
+                                (uint8_t *)"Monitoring stopped.\r\n",
+                                21U,
+                                100U
+                            );
+                        }
+                        else
+                        {
+                            HAL_UART_Transmit(
+                                &huart2,
+                                (uint8_t *)"Monitoring already stopped.\r\n",
+                                29U,
+                                100U
+                            );
+                        }
+                    }
+                    else if (strcmp(command_buffer, CMD_STATUS) == 0)
+                    {
+                        if (monitoring_running != 0U)
+                        {
+                            HAL_UART_Transmit(
+                                &huart2,
+                                (uint8_t *)"STATUS: RUNNING\r\n",
+                                17U,
+                                100U
+                            );
+                        }
+                        else
+                        {
+                            HAL_UART_Transmit(
+                                &huart2,
+                                (uint8_t *)"STATUS: STOPPED\r\n",
+                                17U,
+                                100U
+                            );
+                        }
+                    }
+                    else
+                    {
+                        HAL_UART_Transmit(
+                            &huart2,
+                            (uint8_t *)"Unknown command.\r\n",
+                            18U,
+                            100U
+                        );
+                    }
+                }
+            }
+            else if (command_index < (COMMAND_BUFFER_SIZE - 1U))
+            {
+                if (received_byte >= 'a' && received_byte <= 'z')
+                {
+                    received_byte = received_byte - ('a' - 'A');
+                }
+
+                command_buffer[command_index] = (char)received_byte;
+                command_index++;
+            }
+            else
+            {
+                command_index = 0U;
+            }
         }
 
         // Check if the telemetry period has elapsed
@@ -241,7 +479,9 @@ void StartModbusCommTask(void *argument)
         uint32_t telemetry_ticks =
             (TELEMETRY_PERIOD_MS * osKernelGetTickFreq()) / 1000U;
 
-        if ((current_tick - last_telemetry_tick) >= telemetry_ticks)
+        // FIX: only send telemetry while monitoring is running
+        if ((monitoring_running != 0U) &&
+            (current_tick - last_telemetry_tick) >= telemetry_ticks)
         {
             last_telemetry_tick = current_tick;
 
@@ -254,12 +494,12 @@ void StartModbusCommTask(void *argument)
                 tx_length = snprintf(
                     tx_buffer,
                     sizeof(tx_buffer),
-                    "SEQ=%lu TIME=%lu V=%lu mV I=%lu mA P=%lu mW STATE=%u VALID=%u\r\n",
+					"SEQ=%lu TIME=%lu V=%lu mV I=%lu uA P=%lu uW STATE=%u VALID=%u\r\n",
                     (unsigned long)localSnapshot.sequence_number,
                     (unsigned long)localSnapshot.timestamp_ms,
                     (unsigned long)localSnapshot.voltage_mV,
-                    (unsigned long)localSnapshot.current_mA,
-                    (unsigned long)localSnapshot.power_mW,
+					(unsigned long)localSnapshot.current_uA,
+					(unsigned long)localSnapshot.power_uW,
                     (unsigned int)localSnapshot.fault_state,
                     (unsigned int)localSnapshot.data_valid
                 );
@@ -285,7 +525,6 @@ void StartModbusCommTask(void *argument)
         osDelay(1U);
     }
 }
-
 
 
 /* Private application code --------------------------------------------------*/
@@ -368,7 +607,16 @@ static uint8_t ReadMeasurementSnapshot(
           uart_rx_error_count++;
           uart_rx_last_error = error;
           uart_rx_error_flags |= error;
+
+          // FIX: in interrupt mode an overrun/framing error stops reception, so re-arm it
+          if (HAL_UART_Receive_IT(
+                  &huart2,
+                  &uart_rx_byte,
+                  1U
+              ) != HAL_OK)
+          {
+              uart_rx_rearm_errors++;
+          }
       }
   }
 /* USER CODE END Application */
-
