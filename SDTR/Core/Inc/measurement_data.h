@@ -29,7 +29,7 @@ typedef struct
 
     uint32_t voltage_mV; //
     uint32_t current_uA; // Current in microamps
-    uint32_t power_uW;   // Power in microwatts
+    uint32_t power_nW;
 
     PV_State_t fault_state;   // communicates the local detection result
 

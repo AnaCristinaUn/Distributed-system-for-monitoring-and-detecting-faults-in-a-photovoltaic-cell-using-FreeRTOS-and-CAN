@@ -25,7 +25,7 @@ void ModbusRegisters_UpdateMeasurement(
     		(uint16_t)snapshot->current_uA;
 
     holding_registers[MODBUS_REG_POWER] =
-    		(uint16_t)snapshot->power_uW;
+    		(uint16_t)snapshot->power_nW;
 
     holding_registers[MODBUS_REG_FAULT] =
         (uint16_t)snapshot->fault_state;

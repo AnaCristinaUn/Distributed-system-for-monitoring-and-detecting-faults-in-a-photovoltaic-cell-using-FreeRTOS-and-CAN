@@ -283,8 +283,8 @@ void StartRealTimeTask(void *argument)
 	                            (panel_mV * 1000U) / PV_LOAD_RESISTANCE_OHMS
 	                            + (panel_mV * 1000U) / PV_DIVIDER_RESISTANCE_OHMS;
 
-	                        newSnapshot.power_uW =
-	                            (panel_mV * newSnapshot.current_uA) / 1000U;
+	                        newSnapshot.power_nW =
+	                            panel_mV * newSnapshot.current_uA;
 
 	                        newSnapshot.fault_state = PV_STATE_NORMAL;
 	                        newSnapshot.data_valid = 1U;
@@ -494,12 +494,12 @@ void StartModbusCommTask(void *argument)
                 tx_length = snprintf(
                     tx_buffer,
                     sizeof(tx_buffer),
-					"SEQ=%lu TIME=%lu V=%lu mV I=%lu uA P=%lu uW STATE=%u VALID=%u\r\n",
+					"SEQ=%lu TIME=%lu V=%lu mV I=%lu uA P=%lu nW STATE=%u VALID=%u\r\n",
                     (unsigned long)localSnapshot.sequence_number,
                     (unsigned long)localSnapshot.timestamp_ms,
                     (unsigned long)localSnapshot.voltage_mV,
 					(unsigned long)localSnapshot.current_uA,
-					(unsigned long)localSnapshot.power_uW,
+					(unsigned long)localSnapshot.power_nW,
                     (unsigned int)localSnapshot.fault_state,
                     (unsigned int)localSnapshot.data_valid
                 );
