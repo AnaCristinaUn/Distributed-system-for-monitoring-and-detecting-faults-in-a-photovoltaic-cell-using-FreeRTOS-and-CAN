@@ -53,6 +53,9 @@
 
 #define PV_LOAD_RESISTANCE_OHMS     1000U //New load resistor
 #define PV_DIVIDER_RESISTANCE_OHMS  14700U //10k plus 4.7k
+//#define PV_MEDIAN_WINDOW_SIZE 10U
+
+#define PV_MAX_VALID_VOLTAGE_MV 8000U
 
 /* USER CODE END PD */
 
@@ -212,6 +215,62 @@ static HAL_StatusTypeDef ReadAdcChannel(uint32_t channel, uint32_t *raw)
     return HAL_ERROR;
 }
 
+
+//static uint32_t CalculateMedianTwice(const uint32_t *samples)
+//{
+//    uint32_t sorted[PV_MEDIAN_WINDOW_SIZE];
+//
+//    for (uint32_t i = 0U; i < PV_MEDIAN_WINDOW_SIZE; i++)
+//    {
+//        sorted[i] = samples[i];
+//    }
+//
+//    /* Sort the samples using insertion sort */
+//    for (uint32_t i = 1U; i < PV_MEDIAN_WINDOW_SIZE; i++)
+//    {
+//        uint32_t key = sorted[i];
+//        int32_t j = (int32_t)i - 1;
+//
+//        while ((j >= 0) && (sorted[j] > key))
+//        {
+//            sorted[j + 1] = sorted[j];
+//            j--;
+//        }
+//
+//        sorted[j + 1] = key;
+//    }
+//
+//    /* Return twice the median to avoid floating-point arithmetic */
+//    return sorted[4] + sorted[5];
+//}
+
+
+static PV_State_t ClassifyPVMeasurement(uint32_t voltage_mV)
+{
+    if (voltage_mV <= 32U)
+    {
+        if (voltage_mV <= 10U)
+        {
+            return PV_STATE_SEVERE_SHADING;
+        }
+        else
+        {
+            return PV_STATE_PARTIAL_SHADING;
+        }
+    }
+    else
+    {
+        if (voltage_mV <= 917U)
+        {
+            return PV_STATE_NORMAL;
+        }
+        else
+        {
+            return PV_STATE_SENSOR_ERROR;
+        }
+    }
+}
+
 /* USER CODE END Header_StartRealTimeTask */
 void StartRealTimeTask(void *argument)
 {
@@ -229,6 +288,9 @@ void StartRealTimeTask(void *argument)
 	    uint32_t vdda_mV = 3300U;   /* fallback if the VREFINT read fails */
 	    uint32_t adc_mV = 0U;
 	    uint32_t panel_mV = 0U;
+	 //   uint32_t voltage_window[PV_MEDIAN_WINDOW_SIZE] = {0};
+	//    uint32_t window_count = 0U;
+	 //   uint32_t window_index = 0U;
 
 	    HAL_ADCEx_Calibration_Start(&hadc1);
 
@@ -240,6 +302,9 @@ void StartRealTimeTask(void *argument)
 	            osFlagsWaitAny,
 	            osWaitForever
 	        );
+	        /* Start with a fresh temporal window */
+	       // window_count = 0U;
+	       // window_index = 0U;
 
 	        /* Monitoring is active */
 	        for (;;)
@@ -248,7 +313,7 @@ void StartRealTimeTask(void *argument)
 	            uint32_t flags = osThreadFlagsWait(
 	                MONITORING_STOP_FLAG | MONITORING_START_FLAG,
 	                osFlagsWaitAny,
-	                500U
+					osKernelGetTickFreq()
 	            );
 
 	            /* Timeout: perform monitoring cycle */
@@ -278,6 +343,19 @@ void StartRealTimeTask(void *argument)
 	                        panel_mV = (adc_mV * 147U) / 47U;
 
 	                        newSnapshot.voltage_mV = panel_mV;
+	                        if (panel_mV > PV_MAX_VALID_VOLTAGE_MV)
+	                        {
+	                            newSnapshot.current_uA = 0U;
+	                            newSnapshot.power_nW = 0U;
+	                            newSnapshot.fault_state = PV_STATE_SENSOR_ERROR;
+	                            newSnapshot.data_valid = 0U;
+
+	                          //  window_count = 0U;
+	                         //   window_index = 0U;
+	                        }
+	                        else
+	                        {
+//	                        newSnapshot.voltage_mV = panel_mV;
 
 	                        newSnapshot.current_uA =
 	                            (panel_mV * 1000U) / PV_LOAD_RESISTANCE_OHMS
@@ -286,19 +364,47 @@ void StartRealTimeTask(void *argument)
 	                        newSnapshot.power_nW =
 	                            panel_mV * newSnapshot.current_uA;
 
-	                        newSnapshot.fault_state = PV_STATE_NORMAL;
 	                        newSnapshot.data_valid = 1U;
+
+	                        /* Add the latest valid voltage to the circular buffer */
+//	                        voltage_window[window_index] = panel_mV;
+//
+//	                        window_index = (window_index + 1U) % PV_MEDIAN_WINDOW_SIZE;
+//
+//	                        if (window_count < PV_MEDIAN_WINDOW_SIZE)
+//	                        {
+//	                            window_count++;
+//	                        }
+
+	                        /* Wait until a complete ten-sample window is available */
+//	                        if (window_count == PV_MEDIAN_WINDOW_SIZE)
+//	                        {
+//	                            uint32_t median_twice = CalculateMedianTwice(voltage_window);
+//
+//	                            newSnapshot.fault_state = ClassifyPVMeasurement(median_twice);
+//	                        }
+//	                        else
+//	                        {
+//	                            newSnapshot.fault_state = PV_STATE_STARTUP;
+//	                        }
+	                        newSnapshot.fault_state = ClassifyPVMeasurement(panel_mV);
+	                    }
 	                    }
 	                    else
 	                    {
 	                        newSnapshot.data_valid = 0U;
 	                        newSnapshot.fault_state = PV_STATE_SENSOR_ERROR;
+	                    //    window_count = 0U;
+	                       // window_index = 0U;
 	                    }
+
 	                }
 	                else
 	                {
 	                    newSnapshot.data_valid = 0U;
 	                    newSnapshot.fault_state = PV_STATE_SENSOR_ERROR;
+	                 //   window_count = 0U;
+	                 //   window_index = 0U;
 	                }
 
 	                PublishMeasurementSnapshot(&newSnapshot);

@@ -17,7 +17,9 @@ typedef enum //The compiler assigns integer values automatically starting from 0
     PV_STATE_STARTUP = 0U, // 0, System has started, but no valid monitoring result is available yet
     PV_STATE_NORMAL,       // 1, Measurements are valid and output is within the configured operating range
     PV_STATE_LOW_OUTPUT,   // 2, Output has remained below the configured threshold for the required persistence period
-    PV_STATE_SENSOR_ERROR  // 3, Sensor acquisition or measurement validation has failed
+    PV_STATE_SENSOR_ERROR,  // 3, Sensor acquisition or measurement validation has failed
+	PV_STATE_PARTIAL_SHADING,  // 4, Partial shading detected by the Decision Tree
+	PV_STATE_SEVERE_SHADING    // 5, Severe shading detected by the Decision Tree
 } PV_State_t;
 // Used for a state-machine
 
